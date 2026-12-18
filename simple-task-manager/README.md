@@ -7,6 +7,7 @@ implements it, and suggests what to do next.
 
 - **Rules built in** — the server and the `tm` plugin teach Claude how to use it.
 - **Skills** — `/tm:init`, `/tm:refine`, `/tm:implement`, `/tm:implement-as-coordinator` and `/tm:assess`.
+- **Readable sessions** — the plugin titles each `/tm` session by its run (`#693 Refine · <task title>`, `Implement · eink`) and leaves a `/rename` alone.
 - **Web UI** — browse and edit the same tasks at <http://localhost:7374>, with live updates.
 - **One DB or many** — one per repo by default, or one shared server for every repo and machine.
 
