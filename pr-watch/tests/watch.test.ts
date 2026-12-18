@@ -246,15 +246,19 @@ test('a running deploy shows its job progress in the band', async ($, on) => {
   expect(await bandText($)).toBe('pr-watch · #5 merged, deploy-dev 7/11 sonarqube +1')
 })
 
-test('a dispatched run is watched from the URL gh prints and reported once when it ends', async ($, on) => {
+test('a dispatched run is watched from the URL gh prints, counts the jobs of its previous run and is reported once', async ($, on) => {
   const w = world(on, [])
   const runUrl = 'https://github.com/example-org/example-repo/actions/runs/77'
   on('tool.call', () => ({ result: { stdout: `${runUrl}\n`, stderr: '', interrupted: false }, text: runUrl }))
-  w.gh['run view 77'] = { out: { status: 'in_progress', conclusion: '', workflowName: 'deploy-int', jobs: jobs(3, ['frontend-test'], 11) } }
+  Object.assign(w.gh, {
+    'run list': { out: [{ databaseId: 77 }, { databaseId: 70 }] },
+    'run view 70': { out: { jobs: jobs(11, [], 11) } },
+    'run view 77': { out: { status: 'in_progress', conclusion: '', workflowName: 'deploy-int', jobs: jobs(1, ['npm-audit', 'bise'], 3) } },
+  })
   const { poll } = await start($, on)
   await $.tool.call({ tool: 'Bash', command: 'gh workflow run deploy-int.yml --repo example-org/example-repo --ref main' })
   await poll()
-  expect(await bandText($)).toBe('pr-watch · deploy-int 77 3/11 frontend-test')
+  expect(await bandText($)).toBe('pr-watch · deploy-int 77 1/11 npm-audit +1')
 
   w.gh['run view 77'] = { out: { status: 'completed', conclusion: 'success', workflowName: 'deploy-int', jobs: jobs(11, [], 11) } }
   await poll()
