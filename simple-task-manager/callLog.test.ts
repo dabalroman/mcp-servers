@@ -9,7 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createStore, type Store } from './tasks.js';
 import { registerTools } from './mcp/registerTools.js';
-import { attachCallLog, callLogFile, callLogState, redactArgs, setCallLogDir, appendCallLog, type CallLogLine } from './mcp/callLog.js';
+import { attachCallLog, callLogFile, callLogState, redactArgs, setCallLogDir, appendCallLog, identify, logUiCall, type CallLogLine } from './mcp/callLog.js';
 
 describe('redactArgs', () => {
   test('free text becomes its length; enums, identifiers, numbers and booleans stay', () => {
@@ -48,7 +48,7 @@ describe('call log file', () => {
   test('a failed write is swallowed and reported in the state', () => {
     writeFileSync(join(dir, 'not-a-dir'), '');
     setCallLogDir(join(dir, 'not-a-dir', 'task-logs'));
-    const line: CallLogLine = { ts: new Date().toISOString(), session: 's', seq: 1, project: 'p', transport: 'stdio', tool: 'health', args: {}, outcome: 'ok', ms: 0 };
+    const line: CallLogLine = { ts: new Date().toISOString(), session: 's', seq: 1, client: 'unknown', project: 'p', projectSource: 'env', transport: 'stdio', tool: 'health', args: {}, outcome: 'ok', ms: 0 };
     const stderr = process.stderr.write;
     process.stderr.write = (() => true) as typeof process.stderr.write;
     try {
@@ -76,7 +76,7 @@ describe('attachCallLog over a real MCP server', () => {
     registerTools(server, store, { project: 'example', transport: 'stdio' });
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     await server.connect(serverSide);
-    attachCallLog(serverSide, { store, session, project: 'example', transport: 'stdio' });
+    attachCallLog(serverSide, { store, session, project: 'example', projectSource: 'env', transport: 'stdio' });
     client = new Client({ name: 'test-client', version: '0.0.0' });
     await client.connect(clientSide);
   });
@@ -126,8 +126,75 @@ describe('attachCallLog over a real MCP server', () => {
     assert.deepEqual(line?.args, { id, status: 'todo' });
   });
 
+  test('client: a real tool_use id is the agent, toolu_plugin_ a plugin, none unknown', async () => {
+    await client.callTool({ name: 'getNext', arguments: {}, _meta: { 'claudecode/toolUseId': 'toolu_01abc' } });
+    await client.callTool({ name: 'getNext', arguments: {}, _meta: { 'claudecode/toolUseId': 'toolu_plugin_ff' } });
+    await client.callTool({ name: 'getNext', arguments: {} });
+    const [agent, plugin, none] = lines();
+    assert.deepEqual([agent?.client, agent?.toolUseId], ['agent', 'toolu_01abc']);
+    assert.deepEqual([plugin?.client, plugin?.toolUseId], ['plugin', undefined]);
+    assert.deepEqual([none?.client, none?.toolUseId, none?.claudeSession], ['unknown', undefined, undefined]);
+  });
+
+  test('a plugin tag names the client, is kept out of args, and stamps later calls of the session', async () => {
+    await client.callTool({ name: 'getById', arguments: { id: 999, _client: { name: 'active-model', session: 'claude-session-1' } }, _meta: { 'claudecode/toolUseId': 'toolu_plugin_aa' } });
+    await client.callTool({ name: 'getNext', arguments: {}, _meta: { 'claudecode/toolUseId': 'toolu_01def' } });
+    const [tagged, agent] = lines();
+    assert.deepEqual([tagged?.client, tagged?.claudeSession, tagged?.outcome], ['active-model', 'claude-session-1', 'error']);
+    assert.deepEqual(tagged?.args, { id: 999 });
+    assert.deepEqual([agent?.client, agent?.claudeSession], ['agent', 'claude-session-1']);
+    assert.ok(!readFileSync(callLogFile(), 'utf-8').includes('_client'));
+  });
+
+  test('an unknown plugin name falls back to the tool_use id; a malformed tag is still stripped', async () => {
+    await client.callTool({ name: 'getNext', arguments: { _client: { name: 'other', session: 'x'.repeat(101) } }, _meta: { 'claudecode/toolUseId': 'toolu_plugin_bb' } });
+    await client.callTool({ name: 'getNext', arguments: { _client: 'task-watch' } });
+    const [unknownName, malformed] = lines();
+    assert.deepEqual([unknownName?.client, unknownName?.claudeSession], ['plugin', undefined]);
+    assert.deepEqual([malformed?.client, malformed?.args], ['unknown', {}]);
+  });
+
+  test('project is the explicit arg when given (source arg), else the binding', async () => {
+    store.createProject('other');
+    await client.callTool({ name: 'getAll', arguments: { project: 'other' } });
+    await client.callTool({ name: 'getAll', arguments: { project: '  ' } });
+    const [explicit, blank] = lines();
+    assert.deepEqual([explicit?.project, explicit?.projectSource], ['other', 'arg']);
+    assert.deepEqual([blank?.project, blank?.projectSource], ['example', 'env']);
+  });
+
   test('non-tool requests are not logged', async () => {
     await client.listTools();
     assert.equal(lines().length, 0);
+  });
+});
+
+describe('identify', () => {
+  test('the session map keeps the newest 1,000 MCP sessions and ignores "unknown"', () => {
+    const prefix = randomUUID();
+    for (let i = 0; i <= 1000; i++) identify(`${prefix}-${i}`, { _client: { name: 'pr-watch', session: `c-${i}` } }, undefined);
+    assert.equal(identify(`${prefix}-0`, {}, undefined).claudeSession, undefined);
+    assert.equal(identify(`${prefix}-1000`, {}, undefined).claudeSession, 'c-1000');
+    assert.equal(identify('unknown', { _client: { name: 'pr-watch', session: 'c-x' } }, undefined).claudeSession, 'c-x');
+    assert.equal(identify('unknown', {}, undefined).claudeSession, undefined);
+  });
+});
+
+describe('logUiCall', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'stm-calllog-test-'));
+    setCallLogDir(join(dir, 'task-logs'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test('writes a ui row with redacted args', () => {
+    logUiCall({ tool: 'ui:patch', args: { id: 4, title: 'Secret' }, project: 'example', outcome: 'ok', ms: 3 });
+    const line = JSON.parse(readFileSync(callLogFile(), 'utf-8').trim()) as CallLogLine;
+    assert.deepEqual(
+      [line.session, line.client, line.transport, line.projectSource, line.project, line.tool, line.args],
+      ['ui', 'ui', 'ui', 'ui', 'example', 'ui:patch', { id: 4, title: '<6 chars>' }],
+    );
+    assert.equal(typeof line.seq, 'number');
   });
 });

@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { mountTaskApi } from './taskRouter.js';
 import { createStore } from '../../../tasks.js';
+import { callLogFile, type CallLogLine } from '../../../mcp/callLog.js';
 
 let dir: string;
 let dbPath: string;
@@ -253,5 +254,46 @@ describe('/api/keys', () => {
     await request(app).post('/api/keys/').send({ label: 'laptop', project: 'default' });
     const tasks = await request(app).get('/api/tasks/');
     expect(JSON.stringify(tasks.body)).not.toMatch(/stm_|laptop/);
+  });
+});
+
+describe('call log (#641)', () => {
+  const logLines = (): CallLogLine[] => {
+    const file = callLogFile();
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, 'utf-8').trim().split('\n').map((l) => JSON.parse(l) as CallLogLine);
+  };
+
+  it('each write becomes one ui row once the response is sent; reads are not logged', async () => {
+    const added = await request(app).post('/api/tasks/').send({ project: 'default', type: 'bug', priority: 'high', title: 'Secret title' });
+    await request(app).patch(`/api/tasks/${added.body.id}`).send({ priority: 'low' });
+    await request(app).post('/api/tasks/').send({ project: 'default', type: 'bug', priority: 'high', title: '' });
+    await request(app).get('/api/tasks/');
+    await request(app).put('/api/projects/default/repos/web').send({ folder: 'web', role: 'frontend' });
+    await request(app).delete(`/api/tasks/${added.body.id}`);
+
+    const log = logLines();
+    expect(log.map((l) => [l.tool, l.outcome])).toEqual([
+      ['ui:add', 'ok'],
+      ['ui:patch', 'ok'],
+      ['ui:add', 'validation_error'],
+      ['ui:setRepo', expect.any(String)],
+      ['ui:delete', 'ok'],
+    ]);
+    const [add, patch, , repo, del] = log;
+    expect([add?.session, add?.client, add?.transport, add?.projectSource, add?.project]).toEqual(['ui', 'ui', 'ui', 'ui', 'default']);
+    expect(add?.args).toMatchObject({ project: 'default', type: 'bug', priority: 'high', title: '<12 chars>' });
+    expect(patch?.args).toEqual({ id: added.body.id, priority: 'low' });
+    expect(patch?.project).toBeUndefined();
+    expect([repo?.project, (repo?.args as { repo?: string }).repo]).toEqual(['default', 'web']);
+    expect(del?.args).toEqual({ id: added.body.id });
+    expect(fs.readFileSync(callLogFile(), 'utf-8')).not.toContain('Secret title');
+  });
+
+  it('a created key is never in the log', async () => {
+    const created = await request(app).post('/api/keys/').send({ label: 'laptop', project: 'default' });
+    await request(app).post(`/api/keys/${created.body.id}/revoke`);
+    expect(logLines().map((l) => l.tool)).toEqual(['ui:createKey', 'ui:revokeKey']);
+    expect(fs.readFileSync(callLogFile(), 'utf-8')).not.toContain(created.body.key);
   });
 });

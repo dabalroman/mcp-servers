@@ -21,6 +21,16 @@ let dir = resolve(PACKAGE_DIR, 'task-logs');
 let dirReady = false;
 let lastWriteError: string | undefined;
 const seqBySession = new Map<string, number>();
+// MCP session -> Claude session, learnt from plugin tags (`_client`), so untagged
+// agent calls on the same connection get the Claude session too. Process-wide:
+// HTTP builds a server per request. Lost on restart until the next tagged call.
+const claudeSessionByMcp = new Map<string, string>();
+const CLAUDE_SESSION_CAP = 1000;
+const CLAUDE_SESSION_MAX = 100;
+const PLUGIN_CLIENTS = new Set(['task-watch', 'active-model', 'pr-watch']);
+// Claude Code puts its tool_use id on every tools/call; plugin calls get this prefix.
+const TOOL_USE_ID_META = 'claudecode/toolUseId';
+const PLUGIN_TOOL_USE_PREFIX = 'toolu_plugin_';
 
 /** Tests only: point the log at a temp dir and reset the write state. */
 export function setCallLogDir(path: string): void {
@@ -42,12 +52,20 @@ export function redactArgs(value: unknown, key?: string): unknown {
   return value;
 }
 
+export type ProjectSource = 'arg' | 'header' | 'key' | 'env' | 'fallback' | 'ui';
+export type CallClient = 'agent' | 'task-watch' | 'active-model' | 'pr-watch' | 'plugin' | 'ui' | 'unknown';
+
 export type CallLogLine = {
   ts: string;
   session: string;
+  claudeSession?: string;
   seq: number;
-  project: string;
-  transport: 'stdio' | 'http';
+  client: CallClient;
+  toolUseId?: string;
+  // Absent only on UI rows whose route names no project.
+  project?: string;
+  projectSource: ProjectSource;
+  transport: 'stdio' | 'http' | 'ui';
   tool: string;
   args: unknown;
   from?: string;
@@ -107,9 +125,64 @@ function outcomeOf(msg: JSONRPCMessage): Pick<CallLogLine, 'outcome' | 'error'> 
   return { outcome: text.includes(INVALID_PARAMS) ? 'validation_error' : 'error', error: text.slice(0, ERROR_MAX) };
 }
 
-export type CallLogMeta = { store: Store; session: string; project: string; transport: 'stdio' | 'http' };
+export type CallLogMeta = { store: Store; session: string; project: string; projectSource: 'header' | 'key' | 'env' | 'fallback'; transport: 'stdio' | 'http' };
 
-type Pending = { ts: string; start: number; tool: string; args: unknown; from?: string };
+type Identity = { client: CallClient; claudeSession?: string; toolUseId?: string };
+
+function rememberClaudeSession(mcpSession: string, claudeSession: string): void {
+  if (mcpSession === 'unknown') return;
+  claudeSessionByMcp.delete(mcpSession);
+  claudeSessionByMcp.set(mcpSession, claudeSession);
+  if (claudeSessionByMcp.size > CLAUDE_SESSION_CAP) {
+    const oldest = claudeSessionByMcp.keys().next().value;
+    if (oldest !== undefined) claudeSessionByMcp.delete(oldest);
+  }
+}
+
+// Plugins tag their calls with an undeclared `_client: { name, session }` arg
+// (the SDK strips it before the handler); everything else is told apart by
+// Claude Code's tool_use id: a real one is the agent, toolu_plugin_ a plugin.
+function clientOf(toolUseId: string | undefined): CallClient {
+  if (toolUseId === undefined) return 'unknown';
+  return toolUseId.startsWith(PLUGIN_TOOL_USE_PREFIX) ? 'plugin' : 'agent';
+}
+
+export function identify(mcpSession: string, args: unknown, meta: unknown): Identity {
+  const rawId = (meta as Record<string, unknown> | undefined)?.[TOOL_USE_ID_META];
+  const toolUseId = typeof rawId === 'string' && rawId !== '' ? rawId : undefined;
+  const tag = (args as { _client?: unknown } | undefined)?._client;
+  let client: CallClient | undefined;
+  let tagged: string | undefined;
+  if (tag !== null && typeof tag === 'object') {
+    const { name, session } = tag as { name?: unknown; session?: unknown };
+    if (typeof name === 'string' && PLUGIN_CLIENTS.has(name)) client = name as CallClient;
+    if (typeof session === 'string' && session !== '' && session.length <= CLAUDE_SESSION_MAX) {
+      tagged = session;
+      rememberClaudeSession(mcpSession, session);
+    }
+  }
+  client ??= clientOf(toolUseId);
+  const claudeSession = tagged ?? claudeSessionByMcp.get(mcpSession);
+  return {
+    client,
+    ...(claudeSession === undefined ? {} : { claudeSession }),
+    ...(client === 'agent' && toolUseId !== undefined ? { toolUseId } : {}),
+  };
+}
+
+function withoutTag(args: unknown): unknown {
+  if (args === null || typeof args !== 'object' || Array.isArray(args) || !('_client' in args)) return args;
+  const { _client: _, ...rest } = args as Record<string, unknown>;
+  return rest;
+}
+
+function argProject(args: unknown): string | undefined {
+  const raw = (args as { project?: unknown } | undefined)?.project;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed === '' ? undefined : trimmed;
+}
+
+type Pending = Identity & { ts: string; start: number; tool: string; args: unknown; from?: string; project: string; projectSource: ProjectSource };
 
 /** Wraps a connected transport (call after server.connect) so each tools/call request and its response become one log line. */
 export function attachCallLog(transport: Transport, meta: CallLogMeta): void {
@@ -118,9 +191,19 @@ export function attachCallLog(transport: Transport, meta: CallLogMeta): void {
   const receive = transport.onmessage;
   transport.onmessage = (msg, extra) => {
     if ('method' in msg && msg.method === 'tools/call' && 'id' in msg) {
-      const params = msg.params as { name?: unknown; arguments?: unknown } | undefined;
+      const params = msg.params as { name?: unknown; arguments?: unknown; _meta?: unknown } | undefined;
       const tool = typeof params?.name === 'string' ? params.name : '';
-      const entry: Pending = { ts: new Date().toISOString(), start: performance.now(), tool, args: redactArgs(params?.arguments ?? {}) };
+      const args = params?.arguments ?? {};
+      const explicit = argProject(args);
+      const entry: Pending = {
+        ts: new Date().toISOString(),
+        start: performance.now(),
+        tool,
+        args: redactArgs(withoutTag(args)),
+        project: explicit ?? meta.project,
+        projectSource: explicit === undefined ? meta.projectSource : 'arg',
+        ...identify(meta.session, args, params?._meta),
+      };
       if (tool === 'setStatus') entry.from = currentStatus(meta.store, params?.arguments);
       pending.set(msg.id, entry);
     }
@@ -136,8 +219,12 @@ export function attachCallLog(transport: Transport, meta: CallLogMeta): void {
       appendCallLog({
         ts: call.ts,
         session: meta.session,
+        ...(call.claudeSession === undefined ? {} : { claudeSession: call.claudeSession }),
         seq: nextSeq(meta.session),
-        project: meta.project,
+        client: call.client,
+        ...(call.toolUseId === undefined ? {} : { toolUseId: call.toolUseId }),
+        project: call.project,
+        projectSource: call.projectSource,
         transport: meta.transport,
         tool: call.tool,
         args: call.args,
@@ -148,4 +235,24 @@ export function attachCallLog(transport: Transport, meta: CallLogMeta): void {
     }
     return send(msg, options);
   };
+}
+
+export type UiCall = { tool: string; args: unknown; project?: string; outcome: CallLogLine['outcome']; error?: string; ms: number };
+
+/** One line for a task-UI write (#641): the UI's REST API bypasses MCP. */
+export function logUiCall(call: UiCall): void {
+  appendCallLog({
+    ts: new Date().toISOString(),
+    session: 'ui',
+    seq: nextSeq('ui'),
+    client: 'ui',
+    ...(call.project === undefined ? {} : { project: call.project }),
+    projectSource: 'ui',
+    transport: 'ui',
+    tool: call.tool,
+    args: redactArgs(call.args),
+    outcome: call.outcome,
+    ...(call.error === undefined ? {} : { error: call.error.slice(0, ERROR_MAX) }),
+    ms: call.ms,
+  });
 }

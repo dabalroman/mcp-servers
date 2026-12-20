@@ -40,8 +40,11 @@ const harness = (on: On, lines: (string | undefined)[], state: () => State) => {
   }))
   on('clock.every', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'this-session' }))
   on('mcp.call', (_, e) => {
     const { open, rows } = state()
+    // The call log's tag (#641): every plugin call names the plugin and the session.
+    expect(e.args._client).toEqual({ name: 'active-model', session: 'this-session' })
 
     return e.tool === 'getOverview'
       ? { value: answer({ overview: [{ type: 'feature', open }] }) }

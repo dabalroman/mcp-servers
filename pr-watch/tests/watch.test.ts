@@ -59,6 +59,8 @@ function world(on: On, tasks: Task[], branch = 'main') {
   })
   on('mcp.call', (_, e) => {
     const a = e.args
+    // The call log's tag (#641): every plugin call names the plugin and the session.
+    expect(a._client).toEqual({ name: 'pr-watch', session: 'this-session' })
     switch (e.tool) {
       case 'getByExternalId':
         return answer({ tasks: tasks.filter(t => t.externalId === a.externalId) })

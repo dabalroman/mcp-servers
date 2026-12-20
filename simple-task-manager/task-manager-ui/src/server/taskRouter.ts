@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTaskApi, type TaskApi } from './taskApi.js';
+import { logUiCall } from '../../../mcp/callLog.js';
 import { isStaleSchemaError, isValidationError } from './taskStore.js';
 
 type Next = (err?: unknown) => void;
@@ -16,15 +17,73 @@ export function mountTaskApi(middlewareStack: MiddlewareStack, opts: MountOption
   const dbPath = opts.dbPath ?? resolveDefaultDbPath();
   const api = createTaskApi({ dbPath });
 
-  middlewareStack.use('/api/tasks', withBody(api, dispatch, { stream: true }));
-  middlewareStack.use('/api/projects', withBody(api, dispatchProjects, { stream: false }));
-  middlewareStack.use('/api/keys', withBody(api, dispatchKeys, { stream: false }));
+  middlewareStack.use('/api/tasks', withBody(api, dispatch, { stream: true, actionOf: taskAction }));
+  middlewareStack.use('/api/projects', withBody(api, dispatchProjects, { stream: false, actionOf: projectAction }));
+  middlewareStack.use('/api/keys', withBody(api, dispatchKeys, { stream: false, actionOf: keyAction }));
   return { dispose: () => api.dispose() };
 }
 
 type Dispatch = typeof dispatch;
 
-function withBody(api: TaskApi, route: Dispatch, { stream }: { stream: boolean }): Handler {
+// A UI write as a call-log row (#641): the tool name, the path ids merged into
+// the body as args, and the project when the route names one.
+type UiAction = { tool: string; args: Record<string, unknown>; project?: string };
+type ActionOf = (method: string, pathname: string, body: Record<string, unknown>) => UiAction | undefined;
+
+function bodyProject(body: Record<string, unknown>): string | undefined {
+  return typeof body.project === 'string' && body.project.trim() !== '' ? body.project.trim() : undefined;
+}
+
+function withProject(action: Omit<UiAction, 'project'>, project: string | undefined): UiAction {
+  return project === undefined ? action : { ...action, project };
+}
+
+function taskAction(method: string, pathname: string, body: Record<string, unknown>): UiAction | undefined {
+  const id = pathname.match(/^\/(\d+)$/)?.[1];
+  const reorder = pathname.match(/^\/(\d+)\/reorder$/)?.[1];
+  const project = bodyProject(body);
+  if (method === 'POST' && pathname === '/') return withProject({ tool: 'ui:add', args: body }, project);
+  if (method === 'PATCH' && id !== undefined) return withProject({ tool: 'ui:patch', args: { id: Number(id), ...body } }, project);
+  if (method === 'POST' && reorder !== undefined) return { tool: 'ui:reorder', args: { id: Number(reorder), ...body } };
+  if (method === 'DELETE' && id !== undefined) return { tool: 'ui:delete', args: { id: Number(id) } };
+  return undefined;
+}
+
+function projectAction(method: string, pathname: string, body: Record<string, unknown>): UiAction | undefined {
+  const segments = pathname.split('/').slice(1).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  const [project, kind, name] = segments;
+  if (method === 'POST' && pathname === '/') return { tool: 'ui:createProject', args: body };
+  if (project === undefined || project === '') return undefined;
+  if (method === 'PATCH' && segments.length === 1) return { tool: 'ui:patchProject', args: body, project };
+  if (segments.length !== 3 || name === undefined) return undefined;
+  if (kind === 'repos' && method === 'PUT') return { tool: 'ui:setRepo', args: { ...body, repo: name }, project };
+  if (kind === 'repos' && method === 'DELETE') return { tool: 'ui:deleteRepo', args: { repo: name }, project };
+  if (kind === 'contracts' && method === 'PUT') return { tool: 'ui:setContract', args: { ...body, contract: name }, project };
+  if (kind === 'contracts' && method === 'DELETE') return { tool: 'ui:deleteContract', args: { contract: name }, project };
+  return undefined;
+}
+
+function keyAction(method: string, pathname: string, body: Record<string, unknown>): UiAction | undefined {
+  const revoke = pathname.match(/^\/(\d+)\/revoke$/)?.[1];
+  if (method === 'POST' && pathname === '/') return withProject({ tool: 'ui:createKey', args: body }, bodyProject(body));
+  if (method === 'POST' && revoke !== undefined) return { tool: 'ui:revokeKey', args: { id: Number(revoke) } };
+  return undefined;
+}
+
+function outcomeOf(status: number): 'ok' | 'validation_error' | 'error' {
+  if (status < 400) return 'ok';
+  return status < 500 ? 'validation_error' : 'error';
+}
+
+// Logged once the response is sent, so the status code says how it went.
+function logWhenDone(res: ServerResponse, action: UiAction | undefined, start: number): void {
+  if (action === undefined) return;
+  res.once('finish', () => {
+    logUiCall({ ...action, outcome: outcomeOf(res.statusCode), ms: Math.round(performance.now() - start) });
+  });
+}
+
+function withBody(api: TaskApi, route: Dispatch, { stream, actionOf }: { stream: boolean; actionOf: ActionOf }): Handler {
   return (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://x');
     const pathname = url.pathname;
@@ -36,13 +95,19 @@ function withBody(api: TaskApi, route: Dispatch, { stream }: { stream: boolean }
     }
 
     if (method === 'POST' || method === 'PATCH' || method === 'PUT' || method === 'DELETE') {
-      if (req.body !== undefined) return void route(req, res, next, pathname, method, api);
+      const start = performance.now();
+      const write = () => {
+        const body = req.body !== null && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body as Record<string, unknown> : {};
+        logWhenDone(res, actionOf(method, pathname, body), start);
+        void route(req, res, next, pathname, method, api);
+      };
+      if (req.body !== undefined) return write();
 
       let raw = '';
       req.on('data', (c: Buffer | string) => { raw += c; });
       req.on('end', () => {
         try { req.body = raw ? JSON.parse(raw) : {}; } catch { req.body = {}; }
-        void route(req, res, next, pathname, method, api);
+        write();
       });
       return;
     }

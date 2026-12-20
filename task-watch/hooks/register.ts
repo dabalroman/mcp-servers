@@ -48,10 +48,16 @@ const save = async ($: EngineInterface, watch: Watch): Promise<void> => {
   await $.state.set(WATCH, JSON.parse(JSON.stringify(watch)) as Watch)
 }
 
+// Names this plugin and the Claude session in the task-manager's call log (#641); the server strips it.
+const tagged = async ($: EngineInterface, args: Json): Promise<Json> => ({
+  ...args,
+  _client: { name: 'task-watch', session: await $.session.id() },
+})
+
 const taskCall =
   ($: EngineInterface): TaskCall =>
   async (tool, args) => {
-    const result = await $.mcp.call(TASK_SERVER, tool, args).catch(() => {
+    const result = await $.mcp.call(TASK_SERVER, tool, await tagged($, args)).catch(() => {
       throw new TaskManagerAbsent()
     })
     const block = result.content.find(b => b.type === 'text')

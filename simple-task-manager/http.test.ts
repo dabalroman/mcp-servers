@@ -269,6 +269,23 @@ describe('call log over HTTP', () => {
     assert.deepEqual([first?.transport, first?.project, first?.outcome, second?.outcome], ['http', 'a', 'ok', 'validation_error']);
   });
 
+  test('projectSource says whether X-Project or the key default bound the call', async () => {
+    await call(await connect('a'), 'getNext');
+    await call(await connect(undefined), 'getNext');
+    const [withHeader, withKey] = logLines();
+    assert.deepEqual([withHeader?.project, withHeader?.projectSource], ['a', 'header']);
+    assert.deepEqual([withKey?.project, withKey?.projectSource], ['b', 'key']);
+  });
+
+  test('a tagged plugin call teaches the session map; a later agent call on the same connection gets the Claude session', async () => {
+    const client = await connect('a');
+    await client.callTool({ name: 'getNext', arguments: { _client: { name: 'task-watch', session: 'claude-1' } }, _meta: { 'claudecode/toolUseId': 'toolu_plugin_1' } });
+    await client.callTool({ name: 'getNext', arguments: {}, _meta: { 'claudecode/toolUseId': 'toolu_agent_1' } });
+    const [plugin, agent] = logLines();
+    assert.deepEqual([plugin?.client, plugin?.claudeSession], ['task-watch', 'claude-1']);
+    assert.deepEqual([agent?.client, agent?.claudeSession, agent?.toolUseId], ['agent', 'claude-1', 'toolu_agent_1']);
+  });
+
   test('a call without the header logs session "unknown"', async () => {
     const body = JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'getNext', arguments: {} } });
     const res = await raw({ method: 'POST', headers: { ...authed(), 'X-Project': 'a' }, body });

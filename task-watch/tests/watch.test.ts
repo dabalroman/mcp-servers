@@ -92,8 +92,11 @@ function world(on: On, tasks: Task[]) {
         return reply({ error: 'unexpected' })
     }
   })
+  on('session.id', () => ({ value: 'this-session' }))
   on('mcp.call', (_, e) => {
     const a = e.args
+    // The call log's tag (#641): every plugin call names the plugin and the session.
+    expect(a._client).toEqual({ name: 'task-watch', session: 'this-session' })
     if (e.tool === 'getById') return answer({ task: full(byId.get(Number(a.id))!) })
     const since = String(a.since)
     const ids = (a.ids ?? []) as number[]

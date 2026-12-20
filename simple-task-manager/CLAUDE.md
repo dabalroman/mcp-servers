@@ -41,12 +41,16 @@ Not loaded by default. **Read the file before working on its topic.**
 
 ## Call log (#598)
 
-Every MCP tool call, on both transports, becomes one JSON line in `<package>/task-logs/YYYY-MM-DD.jsonl` (UTC day, kept forever, `.gitignore`d; each install logs its own calls). Read it with grep/jq; there is no read tool or UI. Code: `mcp/callLog.ts`.
+Every MCP tool call, on both transports, and every task-UI write becomes one JSON line in `<package>/task-logs/YYYY-MM-DD.jsonl` (UTC day, kept forever, `.gitignore`d; each install logs its own calls). Read it with grep/jq; there is no read tool or UI. Code: `mcp/callLog.ts`.
 
-- Line: `ts, session, seq, project, transport, tool, args, from` (setStatus only: status before the call)`, outcome` (`ok` | `validation_error` | `error`)`, error` (≤500 chars)`, ms`.
+- Line: `ts, session, claudeSession?, seq, client, toolUseId?, project, projectSource, transport, tool, args, from` (setStatus only: status before the call)`, outcome` (`ok` | `validation_error` | `error`)`, error` (≤500 chars)`, ms`.
+- `client` (#641): `agent` | `task-watch` | `active-model` | `pr-watch` | `plugin` | `ui` | `unknown`. Claude Code puts `_meta["claudecode/toolUseId"]` on every tools/call: a real `toolu_…` is the agent (main and subagents alike; logged as `toolUseId` for an exact transcript join), `toolu_plugin_…` a plugin, none `unknown` (SDK or other clients). The three plugins also send an undeclared `_client: { name, session: $.session.id() }` arg; the SDK strips undeclared args before the handler, and the log drops `_client` from `args`. A plugin without the tag (older version) logs `plugin`.
+- `claudeSession`: the Claude session id (= the transcript file name). Learnt from a tagged call and kept in a process-wide MCP-session → Claude-session map (newest 1,000), so agent rows on the same connection get it too. Plugins call at session start, so it is normally known before the agent's first call; restarts lose the map until the next plugin call. No session id reaches the server any other way (no header, no `_meta`).
+- `project` is the effective project: the call's `project` arg when it is a non-empty string (`projectSource: arg`), else the binding: `header` (X-Project), `key` (the API key's default), `env` (`PROJECT_NAME`), `fallback` (`'default'`).
+- UI rows (`taskRouter.ts`, `withBody`): written on the response's `finish`, session/client/transport/projectSource all `ui`, tool `ui:<action>`, args = body + path ids, outcome from the status (4xx = `validation_error`); `project` only when the path or body names one. GETs and `/stream` are not logged. The UI's `src/test/setup.ts` points the log at a temp dir for every test.
 - `args` redaction: numbers, booleans, null and the string values of `status, type, priority, relation, field, project, scope` stay verbatim; every other string becomes `"<N chars>"`. A new enum/identifier param must be added to `VERBATIM_KEYS`, or it logs as a length.
 - Hooked on the **transport** (`onmessage`/`send` wrapped after `server.connect`), not on the tool callbacks: the SDK rejects schema-invalid args before a callback runs and returns them as an `isError` result with `MCP error -32602` text. That text is what marks `validation_error` (unknown tool names land there too).
-- Session: stdio = a UUID per process. HTTP stays stateless. `mcp/http.ts` sets its own `Mcp-Session-Id` header on initialize responses, clients echo it (the SDK client and Claude Code do), and the transport ignores it. A request without it logs `unknown`. `seq` counters live in memory, so they restart after a process restart.
+- `session`: the MCP connection, not the Claude session. stdio = a UUID per process. HTTP stays stateless. `mcp/http.ts` sets its own `Mcp-Session-Id` header on initialize responses, clients echo it (the SDK client and Claude Code do), and the transport ignores it. A request without it logs `unknown`. `seq` counters live in memory, so they restart after a process restart.
 - Writes are one `appendFileSync` per line (O_APPEND, no interleaving across processes), and failures are swallowed. The first failure warns on stderr, and `health` (Runtime) shows today's file, its line count and the last write error.
 - Tests call `setCallLogDir(tmp)`; never let a test write the real `task-logs/`. Don't point it under `/proc`: recursive `mkdirSync` there never returns.
 
@@ -67,6 +71,8 @@ Every MCP tool call, on both transports, becomes one JSON line in `<package>/tas
 ## task-watch (root plugin)
 
 `task-watch/` only reads task-manager (`getById`, `getUpdates`). It suppresses the agent's own writes by applying each call to its snapshot field by field, never by a full `getById` refresh, and ignores `prs` (pr-watch owns them). The live watch sits in module memory mirrored to `$.state`, because every `$.state.get` in one dispatch returns the value from when the dispatch began.
+
+Every task-manager call carries the `_client` tag (see Call log); the tests' `mcp.call` mock asserts it, so their harness must answer `session.id`.
 
 No auto-joins: only `/task-watch` and the `watch` tool add tasks; a child id watches the child alone, an epic id the whole epic; a stored watch without `optIn` is dropped on load. `/tm:implement` and the coordinator start and stop it on the work they run (skills, not the plugin).
 

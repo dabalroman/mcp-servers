@@ -35,10 +35,16 @@ let fails = 0
 let isLoud = false
 let nextAt = 0
 
+// Names this plugin and the Claude session in the task-manager's call log (#641); the server strips it.
+const tagged = async ($: EngineInterface, args: Json): Promise<Json> => ({
+  ...args,
+  _client: { name: 'pr-watch', session: await $.session.id() },
+})
+
 const taskCall =
   ($: EngineInterface): TaskCall =>
   async (tool, args) => {
-    const result = await $.mcp.call(TASK_SERVER, tool, args)
+    const result = await $.mcp.call(TASK_SERVER, tool, await tagged($, args))
     const block = result.content.find(b => b.type === 'text')
     const answer = block?.type === 'text' ? parseJson(block.text) : undefined
     if (result.isError || answer === undefined || answer.error !== undefined) {

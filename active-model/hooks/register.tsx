@@ -64,7 +64,8 @@ const keyOf = (b: Band): string => [b.model, b.context, b.epic ?? '', b.phrase ?
 // The task-manager MCP is optional: absent or unreachable leaves the band as it was.
 async function readTaskTool($: EngineInterface, tool: string, args: Json = {}): Promise<Json | undefined> {
   try {
-    const result = await $.mcp.call(TASK_SERVER, tool, args)
+    // Names this plugin and the Claude session in the task-manager's call log (#641); the server strips it.
+    const result = await $.mcp.call(TASK_SERVER, tool, { ...args, _client: { name: 'active-model', session: await $.session.id() } })
     for (const block of result.content) {
       const parsed = block.type === 'text' ? parseJson(block.text) : undefined
       if (parsed !== undefined) return parsed

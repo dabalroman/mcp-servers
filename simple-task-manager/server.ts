@@ -53,7 +53,8 @@ const store = createStore(resolvedTasksDb);
 
 // PROJECT_NAME binds this connection to a project; list tools default to it.
 // Resolved before the server exists: the instructions depend on its settings.
-const project = process.env.PROJECT_NAME?.trim() || 'default';
+const envProject = process.env.PROJECT_NAME?.trim();
+const project = envProject || 'default';
 if (store.adoptDefaultProject(project)) {
   logToClient('info', `[simple-task-manager] Adopted the "default" project as "${project}"`);
 }
@@ -109,7 +110,7 @@ process.on('exit',    () => { killUi(); try { store.close(); } catch { /* ignore
 const transport = new StdioServerTransport();
 await server.connect(transport);
 // One process per Claude session, so the process is the call log's session.
-attachCallLog(transport, { store, session: randomUUID(), project, transport: 'stdio' });
+attachCallLog(transport, { store, session: randomUUID(), project, projectSource: envProject ? 'env' : 'fallback', transport: 'stdio' });
 
 // Stdin listeners are registered *after* server.connect() resolves so the
 // StdioServerTransport owns stdin first. Attaching listeners before connect()

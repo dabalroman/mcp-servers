@@ -72,7 +72,8 @@ export function createMcpHttpHandler({ store }: { store: Store }): McpHttpHandle
     const raw = req.headers['x-project'];
     // The header overrides the key's default project; keys from before keys had
     // a project rely on it.
-    const project = (Array.isArray(raw) ? raw[0] : raw)?.trim() || verified.project;
+    const header = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+    const project = header || verified.project;
     if (!project) {
       sendError(res, 400, -32600, 'This API key has no default project — send an X-Project header, or create a new key in the UI (Connect a machine)');
       return;
@@ -91,7 +92,7 @@ export function createMcpHttpHandler({ store }: { store: Store }): McpHttpHandle
       });
       await server.connect(transport);
       attachSessionId(transport, res);
-      attachCallLog(transport, { store, session: sessionOf(req), project, transport: 'http' });
+      attachCallLog(transport, { store, session: sessionOf(req), project, projectSource: header ? 'header' : 'key', transport: 'http' });
       await transport.handleRequest(req, res);
     } catch (err) {
       if (!res.headersSent) sendError(res, 500, -32603, `Internal error: ${err instanceof Error ? err.message : String(err)}`);
