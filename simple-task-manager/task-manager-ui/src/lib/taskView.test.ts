@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sortTasks, sortBySeq, groupBySeq, reorderAfterDrop, dropLabel, groupTasks, getSectionValue, nestEpicChildren, countOwnTasks, epicProgress, filterByProject, filterByRepo, activeRepoChoice, UNASSIGNED_REPO, parseViewState, DEFAULT_VIEW, settingsPath, isSettingsPath, matchesTaskQuery, pickProject, projectFromPath, projectPath, defaultView, resolveView, resolveCardViews, nextView } from './taskView';
+import { sortTasks, sortBySeq, groupBySeq, reorderAfterDrop, dropLabel, groupTasks, getSectionValue, nestEpicChildren, countOwnTasks, epicProgress, filterByProject, filterByRepo, activeRepoChoice, UNASSIGNED_REPO, parseViewState, DEFAULT_VIEW, settingsPath, isSettingsPath, matchesTaskQuery, rankSearchResults, revealRepoChoice, pickProject, projectFromPath, projectPath, defaultView, resolveView, resolveCardViews, nextView } from './taskView';
 import type { CardView, CardViewEntry, SortDir } from './taskView';
 import type { Task, TaskStatus } from '@/types/task';
 
@@ -651,5 +651,71 @@ describe('parseViewState', () => {
     expect(v.groupBy).toBe(DEFAULT_VIEW.groupBy);
     expect(v.sortBy).toBe(DEFAULT_VIEW.sortBy);
     expect(v.repos).toEqual({ 'a-project': 'fw' });
+  });
+});
+
+describe('rankSearchResults', () => {
+  const tasks = [
+    makeTask({ id: 5, title: 'Fix #612 crash' }),
+    makeTask({ id: 612, title: 'Search box' }),
+    makeTask({ id: 700, title: 'Search later', status: 'done' }),
+    makeTask({ id: 710, title: 'Search newest' }),
+    makeTask({ id: 600, title: 'Search older' }),
+  ];
+
+  it('returns nothing for an empty or blank query', () => {
+    expect(rankSearchResults(tasks, '')).toEqual([]);
+    expect(rankSearchResults(tasks, '   ')).toEqual([]);
+  });
+
+  it('puts the exact id first, with or without the hash', () => {
+    expect(rankSearchResults(tasks, '#612')[0]?.id).toBe(612);
+    expect(rankSearchResults(tasks, ' 612 ')[0]?.id).toBe(612);
+  });
+
+  it('ranks open before done, then newest id first', () => {
+    expect(rankSearchResults(tasks, 'search').map((t) => t.id)).toEqual([710, 612, 600, 700]);
+  });
+
+  it('keeps id substring matches after the exact one', () => {
+    expect(rankSearchResults(tasks, '61').map((t) => t.id)).toEqual([612, 5]);
+  });
+});
+
+describe('revealRepoChoice', () => {
+  const tasks = [
+    makeTask({ id: 1, project: 'a', repo: 'fw' }),
+    makeTask({ id: 2, project: 'a', repo: 'app' }),
+    makeTask({ id: 3, project: 'a' }),
+    makeTask({ id: 4, project: 'b', repo: 'fw' }),
+  ];
+  const find = (id: number) => tasks.find((t) => t.id === id)!;
+
+  it('keeps the same object when the target passes the filter', () => {
+    const repos = { a: 'fw', b: 'fw' };
+    expect(revealRepoChoice(repos, tasks, find(1))).toBe(repos);
+    expect(revealRepoChoice(repos, tasks, find(3))).toBe(repos);
+  });
+
+  it('keeps the same object when the project has no choice', () => {
+    const repos = { b: 'fw' };
+    expect(revealRepoChoice(repos, tasks, find(2))).toBe(repos);
+  });
+
+  it('drops only the target project entry when it hides the target', () => {
+    expect(revealRepoChoice({ a: 'fw', b: 'fw' }, tasks, find(2))).toEqual({ b: 'fw' });
+  });
+
+  it('drops an Unassigned choice that hides a task with a repo', () => {
+    expect(revealRepoChoice({ a: UNASSIGNED_REPO }, tasks, find(1))).toEqual({});
+  });
+
+  it('keeps an Unassigned choice for a task without a repo', () => {
+    const repos = { a: UNASSIGNED_REPO };
+    expect(revealRepoChoice(repos, tasks, find(3))).toBe(repos);
+  });
+
+  it('matches the project case-insensitively', () => {
+    expect(revealRepoChoice({ A: 'fw' }, tasks, find(2))).toEqual({});
   });
 });

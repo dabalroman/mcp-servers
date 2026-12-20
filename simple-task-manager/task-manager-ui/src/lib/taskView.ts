@@ -286,6 +286,32 @@ export function matchesTaskQuery(task: Task, query: string): boolean {
     task.title.toLowerCase().includes(query.toLowerCase());
 }
 
+// Global search: matches only once there is a query. Exact id ("#612" or "612") first, then open
+// before done, then newest id first.
+export function rankSearchResults(tasks: Task[], query: string): Task[] {
+  const q = query.trim();
+  if (q === '') return [];
+  const exactId = /^#?\d+$/.test(q) ? Number(q.replace('#', '')) : null;
+  const rank = (t: Task) => (t.id === exactId ? 0 : 1);
+  return tasks
+    .filter((t) => matchesTaskQuery(t, q))
+    .sort((a, b) =>
+      rank(a) - rank(b) ||
+      Number(a.status === 'done') - Number(b.status === 'done') ||
+      b.id - a.id);
+}
+
+// The repo choices to keep so `target` is not hidden by its own project's Repo filter: the same
+// object when it is visible (or the project has no choice), else without that project's entry.
+export function revealRepoChoice(repos: Record<string, string>, tasks: Task[], target: Task): Record<string, string> {
+  const key = Object.keys(repos).find((k) => k.toLowerCase() === target.project.toLowerCase());
+  if (key === undefined) return repos;
+  const inProject = filterByProject(tasks, target.project);
+  if (filterByRepo(inProject, repos[key]).some((t) => t.id === target.id)) return repos;
+  const { [key]: _dropped, ...rest } = repos;
+  return rest;
+}
+
 // The remembered selection if it still exists, otherwise the first project
 // alphabetically; null only when there are no projects at all.
 export function pickProject(names: string[], remembered: string | null): string | null {

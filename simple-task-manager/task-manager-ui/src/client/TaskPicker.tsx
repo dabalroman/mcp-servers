@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { ChevronDown, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { matchesTaskQuery } from '@/lib/taskView';
@@ -12,19 +12,38 @@ export type TaskPickerProps = {
   autoFocus?: boolean;
   // For a field near the bottom of a dialog, where a downward list on a phone runs off-screen.
   dropUpOnMobile?: boolean;
+  // Replaces the matchesTaskQuery filter with an already-ranked list; return [] to keep the list closed.
+  rank?: (tasks: Task[], query: string) => Task[];
+  // Highlight the first result as you type, so Enter picks it.
+  highlightFirst?: boolean;
+  // Escape clears the query and blurs the input.
+  escapeClears?: boolean;
+  // Per-row content after the type label (project, done marker…).
+  renderExtra?: (task: Task) => ReactNode;
+  // Shown in the chevron's place while the query is empty.
+  emptyAdornment?: ReactNode;
+  // Merged into the result list's classes, e.g. to widen it past a narrow input.
+  listClassName?: string;
+  inputRef?: RefObject<HTMLInputElement>;
 };
 
-export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobile = false }: TaskPickerProps) {
+export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobile = false, rank, highlightFirst = false, escapeClears = false, renderExtra, emptyAdornment, listClassName, inputRef: externalInputRef }: TaskPickerProps) {
   const [search, setSearch] = useState('');
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(-1);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const ownInputRef = useRef<HTMLInputElement>(null);
+  const inputRef = externalInputRef ?? ownInputRef;
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   // The parent-epic picker unmounts on pick, while the blur timer is still pending.
   useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current); }, []);
 
-  const candidates = tasks.filter((t) => matchesTaskQuery(t, search));
+  const candidates = rank ? rank(tasks, search) : tasks.filter((t) => matchesTaskQuery(t, search));
+
+  useEffect(() => {
+    listRef.current?.querySelector('[data-highlighted]')?.scrollIntoView({ block: 'nearest' });
+  }, [highlight]);
 
   function pick(task: Task) {
     onPick(task);
@@ -81,6 +100,15 @@ export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobi
       }
       return;
     }
+    if (e.key === 'Escape' && escapeClears) {
+      e.preventDefault();
+      e.stopPropagation();
+      setSearch('');
+      setOpen(false);
+      setHighlight(-1);
+      e.currentTarget.blur();
+      return;
+    }
     if (e.key === 'Escape' && open) {
       e.preventDefault();
       e.stopPropagation();
@@ -95,18 +123,21 @@ export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobi
         ref={inputRef}
         autoFocus={autoFocus}
         value={search}
-        onChange={(e) => { setSearch(e.target.value); setOpen(true); setHighlight(-1); }}
+        onChange={(e) => { setSearch(e.target.value); setOpen(true); setHighlight(highlightFirst ? 0 : -1); }}
         onFocus={() => setOpen(true)}
         onBlur={() => { closeTimer.current = setTimeout(() => { setOpen(false); setHighlight(-1); }, 150); }}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
+        aria-label={placeholder}
         className="bg-background border border-border pl-3 pr-8 h-9 text-base text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary w-full"
       />
       {search === '' ? (
-        <ChevronDown
-          className="absolute right-2 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none"
-          strokeWidth={1.5}
-        />
+        emptyAdornment ?? (
+          <ChevronDown
+            className="absolute right-2 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none"
+            strokeWidth={1.5}
+          />
+        )
       ) : (
         <button
           type="button"
@@ -120,10 +151,12 @@ export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobi
       )}
       {open && candidates.length > 0 && (
         <div
+          ref={listRef}
           tabIndex={-1}
           className={cn(
             'absolute left-0 right-0 border border-primary/50 bg-muted shadow-xl shadow-background z-10 max-h-48 overflow-y-auto',
             dropUpOnMobile ? 'bottom-full mb-1 sm:bottom-auto sm:top-full sm:mb-0 sm:mt-1' : 'top-full mt-1',
+            listClassName,
           )}
         >
           {candidates.map((t, i) => (
@@ -134,6 +167,7 @@ export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobi
               onMouseDown={() => { if (closeTimer.current) clearTimeout(closeTimer.current); }}
               onMouseEnter={() => setHighlight(i)}
               onClick={() => pick(t)}
+              data-highlighted={i === highlight ? '' : undefined}
               className={cn(
                 'w-full flex items-center gap-2 px-3 py-2 text-left transition-colors min-w-0',
                 i === highlight ? 'bg-accent/30' : 'hover:bg-accent/20',
@@ -142,6 +176,7 @@ export function TaskPicker({ tasks, onPick, placeholder, autoFocus, dropUpOnMobi
               <span className="text-xs text-muted-foreground/60 shrink-0 font-mono">#{t.id}</span>
               <span className="text-sm text-foreground truncate min-w-0 flex-1">{t.title}</span>
               <span className="text-xs text-muted-foreground/50 shrink-0 ml-auto">{t.type}</span>
+              {renderExtra?.(t)}
             </button>
           ))}
         </div>

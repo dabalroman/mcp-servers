@@ -1,14 +1,16 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { toast } from 'sonner';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { TaskListControls, loadViewState } from '@/components/TaskListControls';
+import { TaskListControls, loadViewState, saveViewState } from '@/components/TaskListControls';
 import { cn } from '@/lib/utils';
-import { NO_SCOPE, groupTasks, nestEpicChildren, countOwnTasks, epicProgress, filterByProject, filterByRepo, activeRepoChoice, pickProject, projectFromPath, projectPath, settingsPath, isSettingsPath, defaultView, resolveCardViews } from '@/lib/taskView';
+import { NO_SCOPE, groupTasks, nestEpicChildren, countOwnTasks, epicProgress, filterByProject, filterByRepo, activeRepoChoice, pickProject, projectFromPath, projectPath, settingsPath, isSettingsPath, defaultView, resolveCardViews, rankSearchResults, revealRepoChoice } from '@/lib/taskView';
 import type { CardView, CardViewEntry, ReorderOrder, ViewState } from '@/lib/taskView';
 import { useTasks } from './useTasks';
 import { TaskCard } from './TaskCard';
 import { EpicChildren } from './EpicChildren';
+import { TaskPicker } from './TaskPicker';
 import { TaskForm, type TaskPrefill } from './TaskForm';
 import { ProjectDialog } from './ProjectDialog';
 import { ProjectSwitcher } from './ProjectSwitcher';
@@ -110,8 +112,40 @@ export default function TaskManager() {
 
   void collapseVersion;
 
-  const navigateToRefRef = useRef(navigateToRef);
-  useEffect(() => { navigateToRefRef.current = navigateToRef; }, [navigateToRef]);
+  // The one jump entry point (ref pills, the added-toast, search). A Repo filter that would hide the
+  // target is dropped first, synchronously, so the card is in the DOM when navigateToRef scrolls.
+  function jumpToTask(id: number) {
+    const all = [...allActive, ...allDone];
+    const target = all.find((t) => t.id === id);
+    if (target) {
+      const repos = revealRepoChoice(view.repos, all, target);
+      if (repos !== view.repos) {
+        const next = { ...view, repos };
+        saveViewState(next);
+        flushSync(() => setView(next));
+      }
+    }
+    navigateToRef(id);
+  }
+
+  const jumpToTaskRef = useRef(jumpToTask);
+  useEffect(() => { jumpToTaskRef.current = jumpToTask; });
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      const input = searchRef.current;
+      if (!input) return;
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      if (el?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      e.preventDefault();
+      input.focus();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
 
   async function handleStatus(id: number, status: TaskStatus) {
     try {
@@ -206,7 +240,7 @@ export default function TaskManager() {
         toast.success(
           <button
             className="w-full text-left cursor-pointer"
-            onClick={() => { navigateToRefRef.current(newId); toast.dismiss(toastId); }}
+            onClick={() => { jumpToTaskRef.current(newId); toast.dismiss(toastId); }}
           >
             #{newId} added
           </button>,
@@ -285,7 +319,7 @@ export default function TaskManager() {
             onStatus={handleStatus}
             onEdit={openEdit}
             onAddChild={openAddChild}
-            onRefClick={navigateToRef}
+            onRefClick={jumpToTask}
             refTargets={refTargets}
             highlighted={highlightedId === task.id}
             progress={task.type === 'epic' ? progress.get(task.id) : undefined}
@@ -304,7 +338,7 @@ export default function TaskManager() {
                   {...cardViewProps(child)}
                   onStatus={handleStatus}
                   onEdit={openEdit}
-                  onRefClick={navigateToRef}
+                  onRefClick={jumpToTask}
                   refTargets={refTargets}
                   highlighted={highlightedId === child.id}
                   nested
@@ -400,8 +434,8 @@ export default function TaskManager() {
         <ProjectSettings key={currentProject.id} project={currentProject} version={data} onSave={handleEditProject} onBack={closeSettings} />
       ) : (
         <>
-          <div className="flex border-b border-border">
-            <div className="flex">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:border-b sm:border-border">
+            <div className="flex border-b border-border sm:flex-1 sm:border-b-0">
               {tabs.map((t) => (
                 <button
                   key={t}
@@ -419,6 +453,31 @@ export default function TaskManager() {
                   </span>
                 </button>
               ))}
+            </div>
+            <div className="sm:w-72 sm:pb-1.5">
+              <TaskPicker
+                tasks={[...allActive, ...allDone]}
+                onPick={(t) => { jumpToTask(t.id); searchRef.current?.blur(); }}
+                placeholder="Search all projects"
+                rank={rankSearchResults}
+                highlightFirst
+                escapeClears
+                inputRef={searchRef}
+                listClassName="sm:left-auto sm:w-[28rem] sm:max-w-[calc(100vw-2rem)] max-h-72"
+                emptyAdornment={
+                  <kbd className="absolute right-2 top-1/2 -translate-y-1/2 border border-border px-1.5 text-2xs font-mono text-muted-foreground pointer-events-none">/</kbd>
+                }
+                renderExtra={(t) => (
+                  <>
+                    {projects.length > 1 && (
+                      <span className="text-xs text-muted-foreground/70 shrink-0 max-w-24 truncate">
+                        {projects.find((p) => p.id.toLowerCase() === t.project.toLowerCase())?.name ?? t.project}
+                      </span>
+                    )}
+                    {t.status === 'done' && <span className="text-xs text-muted-foreground/50 shrink-0">done</span>}
+                  </>
+                )}
+              />
             </div>
           </div>
 

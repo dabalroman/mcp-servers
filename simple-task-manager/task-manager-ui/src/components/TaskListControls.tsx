@@ -23,7 +23,7 @@ export function loadViewState(): ViewState {
   }
 }
 
-function saveViewState(v: ViewState): void {
+export function saveViewState(v: ViewState): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(v));
   } catch {
