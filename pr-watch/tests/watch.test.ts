@@ -39,6 +39,8 @@ function world(on: On, tasks: Task[], branch = 'main') {
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'this-session' }))
+  on('command.register', () => ({ value: { command: 'pr-watch' } }))
+  on('tool.register', () => ({ value: { tool: 'mcp__pr-watch__watch' } }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => {
     prompts.push(e.text)
@@ -222,4 +224,61 @@ test('a task another live session owns is not polled here until this session wri
   await $.tool.call({ tool: 'mcp__task-manager__update', id: 1, summary: 'x' })
   await poll()
   expect(w.ghCalls.some(c => c.startsWith('gh pr view 5'))).toBe(true)
+})
+
+const jobs = (done: number, running: string[], total: number) => [
+  ...Array.from({ length: done }, (_, i) => ({ name: `job${i}`, status: 'completed', conclusion: 'success' })),
+  ...running.map(name => ({ name, status: 'in_progress', conclusion: '' })),
+  ...Array.from({ length: total - done - running.length }, (_, i) => ({ name: `next${i}`, status: 'queued', conclusion: '' })),
+]
+
+test('a running deploy shows its job progress in the band', async ($, on) => {
+  const w = world(on, [{ id: 1, title: 'Example', type: 'feature', externalId: 'ABC-12', prs: [pr(5, 'merged')] }], 'feature/ABC-12_x')
+  Object.assign(w.gh, {
+    'pr view 5': { out: view('MERGED') },
+    'contents/.github/workflows/deploy-dev.yml': { out: {} },
+    'run list': { out: [{ databaseId: 42 }] },
+    'run view 42': { out: { status: 'in_progress', conclusion: '', jobs: jobs(7, ['sonarqube', 'frontend-build'], 11) } },
+  })
+  const { poll } = await start($, on)
+  await poll()
+
+  expect(await bandText($)).toBe('pr-watch · #5 merged, deploy-dev 7/11 sonarqube +1')
+})
+
+test('a dispatched run is watched from the URL gh prints, counts the jobs of its previous run and is reported once', async ($, on) => {
+  const w = world(on, [])
+  const runUrl = 'https://github.com/example-org/example-repo/actions/runs/77'
+  on('tool.call', () => ({ result: { stdout: `${runUrl}\n`, stderr: '', interrupted: false }, text: runUrl }))
+  Object.assign(w.gh, {
+    'run list': { out: [{ databaseId: 77 }, { databaseId: 70 }] },
+    'run view 70': { out: { jobs: jobs(11, [], 11) } },
+    'run view 77': { out: { status: 'in_progress', conclusion: '', workflowName: 'deploy-int', jobs: jobs(1, ['npm-audit', 'bise'], 3) } },
+  })
+  const { poll } = await start($, on)
+  await $.tool.call({ tool: 'Bash', command: 'gh workflow run deploy-int.yml --repo example-org/example-repo --ref main' })
+  await poll()
+  expect(await bandText($)).toBe('pr-watch · deploy-int 77 1/11 npm-audit +1')
+
+  w.gh['run view 77'] = { out: { status: 'completed', conclusion: 'success', workflowName: 'deploy-int', jobs: jobs(11, [], 11) } }
+  await poll()
+  await poll()
+  expect(w.prompts).toEqual([`pr-watch:\n- run deploy-int 77: success 11/11 ${runUrl}`])
+  expect(await bandText($)).toBeUndefined()
+})
+
+test('a stopped task stays unwatched though the branch still names it', async ($, on) => {
+  const w = world(on, [{ id: 1, title: 'Example', type: 'feature', externalId: 'ABC-12', prs: [pr(5, 'open')] }], 'feature/ABC-12_x')
+  Object.assign(w.gh, {
+    'pr view 5': { out: view('OPEN') },
+    'pr checks 5': { exitCode: 8, out: [{ name: 'build', bucket: 'pending', link: 'l1' }] },
+    ...noFeedback(5),
+  })
+  const { poll } = await start($, on)
+  await poll()
+  expect(await bandText($)).toBe('pr-watch · #5 open')
+
+  await $.tool.call({ tool: 'mcp__pr-watch__watch', action: 'stop', tasks: [1] })
+  await poll()
+  expect(await bandText($)).toBeUndefined()
 })

@@ -50,3 +50,15 @@ export function prRefOf(url: string): PrRef | undefined {
 
   return m?.[1] === undefined || m[2] === undefined ? undefined : { repo: m[1], number: Number(m[2]), url }
 }
+
+export type RunRef = { repo: string; id: number; url: string }
+
+const RUN_URL = /https:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/actions\/runs\/(\d+)/
+
+export function runRefOf(text: string): RunRef | undefined {
+  const m = RUN_URL.exec(text)
+
+  return m?.[1] === undefined || m[2] === undefined
+    ? undefined
+    : { repo: m[1], id: Number(m[2]), url: `https://github.com/${m[1]}/actions/runs/${m[2]}` }
+}

@@ -1,6 +1,8 @@
-import type { Gh, PrRef } from './gh.ts'
+import type { Gh, PrRef, RunRef } from './gh.ts'
 
 export type PrStatus = 'draft' | 'open' | 'pipeline_pass' | 'approved' | 'merged' | 'deployed' | 'closed'
+
+export type Progress = { done: number; total: number; running: string[] }
 
 export type Ledger = {
   phase: 'pr' | 'deploy' | 'done'
@@ -8,8 +10,19 @@ export type Ledger = {
   sha?: string
   mergedAt?: string
   run?: number
+  progress?: Progress
+  expected?: number
   failed?: boolean
   quiet?: boolean
+  finishedAt?: number
+}
+
+export type RunLedger = {
+  phase: 'run' | 'done'
+  seen: string[]
+  workflow?: string
+  progress?: Progress
+  expected?: number
   finishedAt?: number
 }
 
@@ -37,9 +50,39 @@ type Check = { name: string; bucket: string; link: string }
 type User = { login: string }
 type Comment = { id: number; user: User; body: string | null; created_at: string; path?: string }
 type Review = { id: number; user: User; body: string | null; state: string; submitted_at: string }
-type Run = { status: string; conclusion: string; jobs: { name: string; status: string; conclusion: string }[] }
+type Job = { name: string; status: string; conclusion: string }
+type Run = { status: string; conclusion: string; jobs: Job[] }
 
 export const newLedger = (): Ledger => ({ phase: 'pr', seen: [] })
+export const newRunLedger = (): RunLedger => ({ phase: 'run', seen: [] })
+
+export const progressOf = (jobs: readonly Job[], expected = 0): Progress => ({
+  done: jobs.filter(j => j.status === 'completed').length,
+  total: Math.max(expected, jobs.length),
+  running: jobs.filter(j => j.status === 'in_progress').map(j => j.name),
+})
+
+// GitHub lists a job only once it is created, so a running run undercounts; the last finished run of the
+// workflow knows the real total (a reusable workflow in the file expands to several jobs). 0 = none found.
+async function expectedTotal(gh: Gh, repo: string, workflow: string, current: number): Promise<number | undefined> {
+  try {
+    const runs = (await gh.json([
+      'run', 'list', '--repo', repo, '--workflow', workflow, '--status', 'completed', '--limit', '2', '--json', 'databaseId',
+    ])) as { databaseId: number }[]
+    const previous = runs.find(r => r.databaseId !== current)
+    if (previous === undefined) return 0
+    const r = (await gh.json(['run', 'view', String(previous.databaseId), '--repo', repo, '--json', 'jobs'])) as { jobs: Job[] }
+
+    return r.jobs.length
+  } catch {
+    return undefined
+  }
+}
+
+const failedJobEvents = (name: string, run: number, runUrl: string, jobs: readonly Job[]): PrEvent[] =>
+  jobs
+    .filter(j => j.status === 'completed' && JOB_FAILED.has(j.conclusion))
+    .map(j => ({ key: `job:${run}:${j.name}`, line: `${name} job ${j.name}: ${j.conclusion} ${runUrl}`, turn: true }))
 
 const snippet = (text: string | null | undefined): string => {
   const t = (text ?? '').replace(/\s+/g, ' ').trim().slice(0, SNIPPET)
@@ -147,9 +190,9 @@ async function pollDeploy(gh: Gh, pr: PrRef, ledger: Ledger, now: number, cfg: P
 
   const runUrl = `https://github.com/${pr.repo}/actions/runs/${ledger.run}`
   const r = (await gh.json(['run', 'view', String(ledger.run), '--repo', pr.repo, '--json', 'status,conclusion,jobs'])) as Run
-  for (const j of r.jobs.filter(j => j.status === 'completed' && JOB_FAILED.has(j.conclusion))) {
-    events.push({ key: `job:${ledger.run}:${j.name}`, line: `${name} job ${j.name}: ${j.conclusion} ${runUrl}`, turn: true })
-  }
+  ledger.expected ??= await expectedTotal(gh, pr.repo, cfg.workflow, ledger.run)
+  ledger.progress = progressOf(r.jobs, ledger.expected)
+  events.push(...failedJobEvents(name, ledger.run, runUrl, r.jobs))
   if (r.status !== 'completed') return { events }
 
   Object.assign(ledger, { phase: 'done', finishedAt: now })
@@ -162,6 +205,28 @@ async function pollDeploy(gh: Gh, pr: PrRef, ledger: Ledger, now: number, cfg: P
   })
 
   return { status: r.conclusion === 'success' ? 'deployed' : undefined, events }
+}
+
+export async function pollRun(gh: Gh, run: RunRef, ledger: RunLedger, now: number): Promise<PrEvent[]> {
+  if (ledger.phase === 'done') return []
+  const r = (await gh.json([
+    'run', 'view', String(run.id), '--repo', run.repo, '--json', 'status,conclusion,workflowName,jobs',
+  ])) as Run & { workflowName: string }
+  ledger.expected ??= await expectedTotal(gh, run.repo, r.workflowName, run.id)
+  const progress = progressOf(r.jobs, ledger.expected)
+  Object.assign(ledger, { workflow: r.workflowName, progress })
+  const events = failedJobEvents(r.workflowName, run.id, run.url, r.jobs)
+  if (r.status !== 'completed') return events
+
+  Object.assign(ledger, { phase: 'done', finishedAt: now })
+  events.push({
+    key: `run:${run.id}`,
+    line: `run ${r.workflowName} ${run.id}: ${r.conclusion} ${progress.done}/${progress.total} ${run.url}`,
+    turn: true,
+    toast: true,
+  })
+
+  return events
 }
 
 export async function pollPr(gh: Gh, pr: PrRef, ledger: Ledger, now: number, cfg: PollConfig, isNew = false): Promise<PollResult> {
